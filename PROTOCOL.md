@@ -44,10 +44,13 @@ The payload is:
 | `0x03` | both | set one property (below) |
 | `0x28` | server → client | level meters, about 20 per second |
 
-A client only needs to send `0x21` and then `0x03` messages. The server does not
-echo a property change back to the client that sent it, but forwards it to all
-other clients. Sometimes it replies with the value converted to its own type
-(see `mute` below).
+A client only needs to send `0x21` and then `0x03` messages. The server forwards
+a property change to all other clients at once, unchanged, and does not echo it
+to the client that sent it. When it stores a different value than it received
+(converted to its own type, or rounded), it sends that stored value to every
+client, the sender included, about 25 ms later (see `gain` and `mute` below). A
+client that sends quickly must therefore not let such an answer to an older
+send overwrite a newer local change.
 
 ## Trees
 
@@ -94,17 +97,43 @@ Value types seen:
 | `5` | NUL-terminated UTF-8 string |
 
 Note that type `3` here carries a value byte, unlike in the tree stream where
-`juce::var` uses markers `2`/`3` alone for true/false.
+`juce::var` uses markers `2`/`3` alone for true/false. Apogee Control 2 sends
+every boolean this way (`03 <key> 00` / `03 <key> 01`), for both true and false.
 
 ## Outputs
 
 | Property | Type to send | Notes |
 | --- | --- | --- |
-| `gain` | double | dB, -64 … 0. Glue calls `setOutputAttenuation` and the OLED updates. |
-| `mute` | int32 `0`/`1` | Glue echoes it back as a type `3` bool. |
+| `gain` | double | dB. Glue calls `setOutputAttenuation` and the OLED updates. Stored in whole dB: -20.5 becomes -21, -20.4 becomes -20, and the rounded value is sent back. Glue itself does not clamp (it stored -70); Duet Bridge limits to -64 … 0. The upper end was not tested on hardware. |
+| `mute` | int32 `0`/`1` | Glue answers every client, the sender included, with a type `3` bool. |
 | `dim` | int32 `0`/`1` | |
 
 Physical knob turns arrive as `0x03` messages with the same keys.
+
+## Inputs and mixer
+
+Recorded from Apogee Control 2 on a Duet 2 (paths below `/dev/DuetII<serial>/`):
+
+| Path | Type | Notes |
+| --- | --- | --- |
+| `hwin/hwin<n>/analogRefLevel` | int32 | Input format. `1` is Mic; `2`, `3` and `4` are the other formats (Line levels, Inst); the exact mapping was not confirmed. |
+| `hwin/hwin<n>/micSettings/PreModelDuet/gain` | double | Mic preamp gain in dB, stored in whole dB. |
+| `hwin/hwin<n>/instSettings/PreModelDuet/gain` | double | Instrument gain, kept separately from the mic gain. |
+| `hwin/hwin<n>/micSettings/phantom` | bool | 48V. |
+| `hwin/hwin<n>/softLimit`, `polarityInvert`, `group` | bool | |
+| `hwout/hwout<n>/routeSource` | int32 | Output source, e.g. `0x18000000` and `0x28000000`. |
+| `mixers/mixer0/channels/channel<n>/volume` | double | dB; `channel0`/`channel1` are the analog inputs, `channel2` is playback. |
+| `mixers/mixer0/channels/channel<n>/pan` | double | 0 … 1, 0.5 is centre. |
+| `mixers/mixer0/channels/channel<n>/mute`, `solo` | bool | |
+| `mixers/mixer0/channels/master/volume`, `mute` | double, bool | |
+
+## Settings across re-plugs
+
+The Duet 2 itself keeps no settings. After it is plugged in again, ApogeeGlue
+reloads the settings it saved, and every value in that tree arrives as a
+string (`"-27.0"`, `"1"`). In testing this was usually current, but once both
+outputs came back at -20 dB instead of the levels in use. Duet Bridge keeps its
+own copy and sends back any value that differs.
 
 ## Things that did not work
 

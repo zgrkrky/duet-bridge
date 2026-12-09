@@ -69,29 +69,57 @@ enum GlueProtocol {
         return frame(type: .setProperty, body: body)
     }
 
-    /// Splits complete frames off the front of `buffer`.
-    static func takeMessages(from buffer: inout Data) -> [(type: UInt8, body: Data)] {
+    /// Largest frame accepted; full trees are a few kilobytes compressed.
+    static let maxFrameLength = 16 * 1024 * 1024
+
+    enum FrameError: Error {
+        case badMagic
+        case tooLarge(Int)
+    }
+
+    /// Splits complete frames off the front of `buffer`. Frames whose payload
+    /// fails the size or CRC checks are skipped. Throws when the stream can no
+    /// longer be trusted (lost sync, absurd length); the caller should reconnect.
+    static func takeMessages(from buffer: inout Data) throws -> [(type: UInt8, body: Data)] {
         var messages: [(UInt8, Data)] = []
         while buffer.count >= 8 {
             let start = buffer.startIndex
+            guard buffer.readUInt32(at: start) == magic else { throw FrameError.badMagic }
             let length = Int(buffer.readUInt32(at: start + 4))
-            guard buffer.readUInt32(at: start) == magic else {
-                buffer.removeAll()
-                break
-            }
+            guard length <= maxFrameLength else { throw FrameError.tooLarge(length) }
             guard buffer.count >= 8 + length else { break }
 
             let payload = buffer.subdata(in: (start + 8)..<(start + 8 + length))
             buffer.removeSubrange(start..<(start + 8 + length))
 
-            guard let first = payload.first else { continue }
-            let sizeWidth = [0x00: 1, 0x40: 2, 0x80: 4][Int(first & 0xC0)] ?? 1
-            let bodyStart = payload.startIndex + 2 + sizeWidth
-            let bodyEnd = payload.endIndex - 1
-            guard bodyStart <= bodyEnd else { continue }
-            messages.append((first & 0x3F, payload.subdata(in: bodyStart..<bodyEnd)))
+            if let message = parsePayload(payload) {
+                messages.append(message)
+            } else {
+                debugLog("dropped malformed glue frame (\(length) bytes)")
+            }
         }
         return messages
+    }
+
+    /// [type][size][crc8(type+size)][body][crc8(body)] -> (type, body)
+    static func parsePayload(_ payload: Data) -> (type: UInt8, body: Data)? {
+        let bytes = [UInt8](payload)
+        guard let first = bytes.first else { return nil }
+        let sizeWidth: Int
+        switch first & 0xC0 {
+        case 0x00: sizeWidth = 1
+        case 0x40: sizeWidth = 2
+        case 0x80: sizeWidth = 4
+        default: return nil
+        }
+        let headEnd = 1 + sizeWidth
+        guard bytes.count >= headEnd + 2 else { return nil }
+        let size = (0..<sizeWidth).reduce(0) { $0 | Int(bytes[1 + $1]) << (8 * $1) }
+        guard bytes.count == headEnd + 1 + size + 1,
+              crc8(bytes[0..<headEnd]) == bytes[headEnd] else { return nil }
+        let body = bytes[(headEnd + 1)..<(headEnd + 1 + size)]
+        guard crc8(body) == bytes[bytes.count - 1] else { return nil }
+        return (first & 0x3F, Data(body))
     }
 
     /// Bodies of tree messages are zlib streams; Foundation only inflates raw deflate.
@@ -109,11 +137,13 @@ enum GlueValue: Equatable {
     case int64(Int64)
     case unsupported
 
-    // juce::var binary markers
+    /// Marker for a setProperty message. Numbers use the juce::var binary
+    /// markers; booleans are sent the way Apogee Control 2 sends them, as
+    /// marker 3 followed by one value byte.
     var typeMarker: UInt8 {
         switch self {
         case .int: 1
-        case .bool(let value): value ? 2 : 3
+        case .bool: 3
         case .double: 4
         case .string: 5
         case .int64: 6
@@ -124,7 +154,8 @@ enum GlueValue: Equatable {
     var payload: [UInt8] {
         switch self {
         case .int(let value): withUnsafeBytes(of: value.littleEndian, Array.init)
-        case .bool, .unsupported: []
+        case .bool(let value): [value ? 1 : 0]
+        case .unsupported: []
         case .double(let value): withUnsafeBytes(of: value.bitPattern.littleEndian, Array.init)
         case .string(let value): Array(value.utf8) + [0]
         case .int64(let value): withUnsafeBytes(of: value.littleEndian, Array.init)

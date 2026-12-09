@@ -15,7 +15,12 @@ cd "$ROOT"
 swift build -c release
 
 mkdir -p "$APP/Contents/MacOS"
-cat > "$APP/Contents/Info.plist" <<'EOF'
+# Info.plist is sealed into the code signature, so a changed plist needs a
+# re-sign just like a changed binary. Write it to a temporary file first and
+# compare.
+PLIST_TMP="$(mktemp)"
+trap 'rm -f "$PLIST_TMP"' EXIT
+cat > "$PLIST_TMP" <<'EOF'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -34,12 +39,13 @@ cat > "$APP/Contents/Info.plist" <<'EOF'
 </plist>
 EOF
 
-if ! cmp -s .build/release/duet-bridge "$BIN"; then
+if ! cmp -s .build/release/duet-bridge "$BIN" || ! cmp -s "$PLIST_TMP" "$APP/Contents/Info.plist"; then
   launchctl bootout "$DOMAIN/$LABEL" 2>/dev/null || true
   pkill -x duet-bridge 2>/dev/null || true
   cp .build/release/duet-bridge "$BIN"
+  cp "$PLIST_TMP" "$APP/Contents/Info.plist"
   codesign --force --sign - --identifier com.local.DuetBridge "$APP"
-  echo "Installed a new binary. macOS will ask for Accessibility permission on first launch."
+  echo "Installed a new build. macOS will ask for Accessibility permission on first launch."
 fi
 
 cat > "$PLIST" <<EOF
