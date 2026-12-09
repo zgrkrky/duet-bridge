@@ -36,7 +36,7 @@ struct DuetState: Equatable {
 enum StateChangeSource {
     case resync // fresh tree from ApogeeGlue
     case local // this process
-    case external // knob, Apogee Control 2, ...
+    case external(OutputTarget) // knob, Apogee Control 2, ...
 }
 
 /// Talks to ApogeeGlue directly, the same way Apogee Control 2 does. All public
@@ -45,7 +45,6 @@ final class GlueClient: @unchecked Sendable {
     static let gainRange = -64.0...0.0
 
     private(set) var state: DuetState?
-    private(set) var isConnected = false
     var onChange: ((DuetState?, StateChangeSource) -> Void)?
 
     private let lock = NSLock()
@@ -53,6 +52,15 @@ final class GlueClient: @unchecked Sendable {
     private var generation = 0
     private var keyMap: [UInt32: (OutputTarget, String)] = [:]
     private var lastTreeLoad = Date.distantPast
+    private var pendingResync: DispatchWorkItem?
+    private var resyncRequested = false // guarded by lock
+    /// Values recently sent from here, per property key. ApogeeGlue answers
+    /// the sender about 25 ms later when it changed or converted the value
+    /// (mute comes back as a bool, gain is rounded to whole dB). An answer to
+    /// an older send can arrive after a newer local change and must not undo
+    /// it, while an answer carrying a corrected value must be applied.
+    private var recentSends: [UInt32: [(time: Date, value: Double)]] = [:]
+    private static let answerWindow: TimeInterval = 0.5
 
     func start() {
         connect()
@@ -60,26 +68,31 @@ final class GlueClient: @unchecked Sendable {
 
     // MARK: Commands
 
-    func setGain(_ target: OutputTarget, dB: Double) {
-        guard var output = state?.outputs[target] else { return }
-        let value = (dB.clamped(to: Self.gainRange) * 2).rounded() / 2
+    /// Each setter returns whether the change was written to ApogeeGlue.
+    @discardableResult
+    func setGain(_ target: OutputTarget, dB: Double) -> Bool {
+        guard var output = state?.outputs[target] else { return false }
+        // ApogeeGlue stores whole dB only; round here so the local copy matches.
+        let value = dB.clamped(to: Self.gainRange).rounded()
         output.gain = value
         update(target, output)
-        send(path: path(target, "gain"), value: .double(value))
+        return send(path: path(target, "gain"), value: .double(value))
     }
 
-    func setMuted(_ target: OutputTarget, _ muted: Bool) {
-        guard var output = state?.outputs[target] else { return }
+    @discardableResult
+    func setMuted(_ target: OutputTarget, _ muted: Bool) -> Bool {
+        guard var output = state?.outputs[target] else { return false }
         output.muted = muted
         update(target, output)
-        send(path: path(target, "mute"), value: .int(muted ? 1 : 0))
+        return send(path: path(target, "mute"), value: .int(muted ? 1 : 0))
     }
 
-    func setDimmed(_ target: OutputTarget, _ dimmed: Bool) {
-        guard var output = state?.outputs[target] else { return }
+    @discardableResult
+    func setDimmed(_ target: OutputTarget, _ dimmed: Bool) -> Bool {
+        guard var output = state?.outputs[target] else { return false }
         output.dimmed = dimmed
         update(target, output)
-        send(path: path(target, "dim"), value: .int(dimmed ? 1 : 0))
+        return send(path: path(target, "dim"), value: .int(dimmed ? 1 : 0))
     }
 
     private func update(_ target: OutputTarget, _ output: OutputState) {
@@ -91,8 +104,14 @@ final class GlueClient: @unchecked Sendable {
         "/dev/\(state?.uid ?? "")/hwout/\(target.treeName)/\(property)"
     }
 
-    private func send(path: String, value: GlueValue) {
-        write(GlueProtocol.setProperty(path: path, value: value))
+    private func send(path: String, value: GlueValue) -> Bool {
+        if let number = value.doubleValue {
+            let key = GlueProtocol.key(path)
+            let now = Date()
+            recentSends[key] = (recentSends[key] ?? []).filter { now.timeIntervalSince($0.time) < Self.answerWindow }
+                + [(now, number)]
+        }
+        return write(GlueProtocol.setProperty(path: path, value: value))
     }
 
     // MARK: Connection
@@ -107,7 +126,13 @@ final class GlueClient: @unchecked Sendable {
 
     private func run(generation myGeneration: Int) {
         let fd = socket(AF_INET, SOCK_STREAM, 0)
-        guard fd >= 0 else { return scheduleReconnect(myGeneration) }
+        guard fd >= 0 else {
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.generation == myGeneration else { return }
+                self.dropState()
+            }
+            return scheduleReconnect(myGeneration)
+        }
 
         var noSigPipe: Int32 = 1
         setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
@@ -125,11 +150,16 @@ final class GlueClient: @unchecked Sendable {
         }
         guard connected == 0 else {
             close(fd)
+            // State kept across a resync must not outlive a failed reconnect.
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.generation == myGeneration else { return }
+                self.dropState()
+            }
             return scheduleReconnect(myGeneration)
         }
 
         lock.withLock { socketFD = fd }
-        write(GlueProtocol.frame(type: .hello, body: []))
+        _ = write(GlueProtocol.frame(type: .hello, body: []))
 
         var buffer = Data()
         var chunk = [UInt8](repeating: 0, count: 64 * 1024)
@@ -137,8 +167,15 @@ final class GlueClient: @unchecked Sendable {
             let count = recv(fd, &chunk, chunk.count, 0)
             if count <= 0 { break }
             buffer.append(chunk, count: count)
-            let messages = GlueProtocol.takeMessages(from: &buffer)
-                .filter { $0.type != GlueMessageType.meters.rawValue }
+            let messages: [(type: UInt8, body: Data)]
+            do {
+                messages = try GlueProtocol.takeMessages(from: &buffer)
+                    .filter { $0.type != GlueMessageType.meters.rawValue }
+            } catch {
+                // Out of sync with the stream; a fresh connection starts clean.
+                debugLog("glue stream error (\(error)); reconnecting")
+                break
+            }
             if !messages.isEmpty {
                 DispatchQueue.main.async { [weak self] in
                     guard let self, self.generation == myGeneration else { return }
@@ -147,18 +184,31 @@ final class GlueClient: @unchecked Sendable {
             }
         }
 
-        lock.withLock {
+        let wasResync = lock.withLock {
             if socketFD == fd { socketFD = -1 }
+            defer { resyncRequested = false }
+            return resyncRequested
         }
         close(fd)
-        debugLog("glue connection closed")
+        debugLog(wasResync ? "glue connection closed for resync" : "glue connection closed")
         DispatchQueue.main.async { [weak self] in
             guard let self, self.generation == myGeneration else { return }
-            self.isConnected = false
-            self.state = nil
-            self.onChange?(nil, .resync)
+            if wasResync {
+                // Keep the last known state until the fresh tree arrives;
+                // bumping the generation cancels the delayed reconnect below.
+                self.connect()
+            } else {
+                self.dropState()
+            }
         }
         scheduleReconnect(myGeneration)
+    }
+
+    private func dropState() {
+        guard state != nil else { return }
+        state = nil
+        keyMap = [:]
+        onChange?(nil, .resync)
     }
 
     private func scheduleReconnect(_ myGeneration: Int) {
@@ -168,23 +218,43 @@ final class GlueClient: @unchecked Sendable {
         }
     }
 
-    /// Drops the connection; the read loop then reconnects and re-reads the tree.
+    /// Runs one resync after `delay`, coalescing requests that arrive meanwhile.
+    /// Skipped if a tree newer than the request has been loaded by then.
+    private func scheduleResync(after delay: TimeInterval) {
+        guard pendingResync == nil else { return }
+        let requestedAt = Date()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.pendingResync = nil
+            guard self.lastTreeLoad < requestedAt else { return }
+            self.resync()
+        }
+        pendingResync = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
+    /// Drops the connection; the read loop then reconnects at once and re-reads
+    /// the tree. The current state is kept meanwhile so the volume keys stay
+    /// intercepted.
     private func resync() {
         lock.withLock {
-            if socketFD >= 0 { shutdown(socketFD, SHUT_RDWR) }
+            guard socketFD >= 0 else { return }
+            resyncRequested = true
+            shutdown(socketFD, SHUT_RDWR)
         }
     }
 
-    private func write(_ data: Data) {
+    private func write(_ data: Data) -> Bool {
         lock.withLock {
-            guard socketFD >= 0 else { return }
-            data.withUnsafeBytes { raw in
+            guard socketFD >= 0 else { return false }
+            return data.withUnsafeBytes { raw in
                 var offset = 0
                 while offset < raw.count {
                     let sent = Darwin.send(socketFD, raw.baseAddress! + offset, raw.count - offset, 0)
-                    if sent <= 0 { break }
+                    if sent <= 0 { return false }
                     offset += sent
                 }
+                return true
             }
         }
     }
@@ -198,13 +268,13 @@ final class GlueClient: @unchecked Sendable {
                 debugLog("could not decode glue tree")
                 return
             }
-            isConnected = true
             lastTreeLoad = Date()
             loadDevice(from: root)
         case .setProperty:
             guard let (key, value) = GlueValue.decodeSetProperty(body),
                   let (target, property) = keyMap[key],
                   var output = state?.outputs[target] else { return }
+            if isStaleAnswer(key: key, value: value) { return }
             switch property {
             case "gain": output.gain = value.doubleValue ?? output.gain
             case "mute": output.muted = value.boolValue ?? output.muted
@@ -213,24 +283,39 @@ final class GlueClient: @unchecked Sendable {
             }
             guard output != state?.outputs[target] else { return }
             state?.outputs[target] = output
-            onChange?(state, .external)
+            onChange?(state, .external(target))
         case .setSubtree, .addTree:
             // A device was plugged in or re-enumerated; the simplest correct
             // response is to fetch the whole tree again.
             let path = String(decoding: body.prefix { $0 != 0 }, as: UTF8.self)
-            if path.hasPrefix("/dev"), Date().timeIntervalSince(lastTreeLoad) > 2 {
-                debugLog("glue tree changed at \(path); resyncing")
-                resync()
-            }
+            guard path.hasPrefix("/dev") else { break }
+            // Changes arriving right after a tree load are usually part of the
+            // same burst, but one may be a real change (e.g. a Duet plugged in
+            // just after connecting), so postpone rather than drop it.
+            let delay = max(0, 2 - Date().timeIntervalSince(lastTreeLoad))
+            debugLog("glue tree changed at \(path); resyncing in \(String(format: "%.1f", delay))s")
+            scheduleResync(after: delay)
         default:
             break
         }
     }
 
+    /// True for an answer that repeats a value sent before the latest local
+    /// change of the same property, i.e. one that would roll that change back.
+    private func isStaleAnswer(key: UInt32, value: GlueValue) -> Bool {
+        let now = Date()
+        guard let number = value.doubleValue,
+              let sends = recentSends[key]?.filter({ now.timeIntervalSince($0.time) < Self.answerWindow }),
+              let latest = sends.last else { return false }
+        return number != latest.value && sends.dropLast().contains { $0.value == number }
+    }
+
     private func loadDevice(from root: GlueTree) {
-        guard let device = root.child("dev")?.children.first(where: { $0.name.hasPrefix("DuetII") })
-            ?? root.child("dev")?.children.first,
-            let hwout = device.child("hwout") else {
+        // Only the Duet 2 is supported: other Apogee devices may lay out
+        // hwout0/hwout1 differently, so never fall back to them.
+        guard let device = root.child("dev")?.children.first(where: { $0.name.hasPrefix("DuetII") }),
+              let hwout = device.child("hwout") else {
+            debugLog("no Duet 2 in glue tree (devices: \(root.child("dev")?.children.map(\.name) ?? []))")
             state = nil
             keyMap = [:]
             onChange?(nil, .resync)
@@ -252,6 +337,7 @@ final class GlueClient: @unchecked Sendable {
         }
 
         keyMap = keys
+        recentSends = [:]
         state = DuetState(
             uid: device.name,
             name: { if case .string(let name) = device.properties["name"] { return name }; return "Duet" }(),

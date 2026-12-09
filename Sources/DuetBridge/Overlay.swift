@@ -3,6 +3,7 @@ import AppKit
 @MainActor
 final class OverlayWindow {
     private let window: NSWindow
+    private let trackLayer = CALayer()
     private let fillLayer = CALayer()
     private let titleField = NSTextField(labelWithString: "Duet")
     private let valueField = NSTextField(labelWithString: "")
@@ -41,10 +42,8 @@ final class OverlayWindow {
         valueField.frame = NSRect(x: 196, y: 54, width: 82, height: 20)
         content.addSubview(valueField)
 
-        let trackLayer = CALayer()
         trackLayer.frame = CGRect(x: 22, y: 26, width: 256, height: 8)
         trackLayer.cornerRadius = 4
-        trackLayer.backgroundColor = NSColor.tertiaryLabelColor.cgColor
         content.layer?.addSublayer(trackLayer)
 
         fillLayer.frame = CGRect(x: 22, y: 26, width: 0, height: 8)
@@ -62,7 +61,12 @@ final class OverlayWindow {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         fillLayer.frame.size.width = CGFloat(normalized.clamped(to: 0...1)) * 256
-        fillLayer.backgroundColor = (output.muted ? NSColor.systemRed.withAlphaComponent(0.5) : NSColor.controlAccentColor).cgColor
+        // Layer colors are fixed CGColors, so resolve the dynamic system colors
+        // for the current light/dark appearance on every show.
+        (window.contentView?.effectiveAppearance ?? NSApp.effectiveAppearance).performAsCurrentDrawingAppearance {
+            trackLayer.backgroundColor = NSColor.tertiaryLabelColor.cgColor
+            fillLayer.backgroundColor = (output.muted ? NSColor.systemRed.withAlphaComponent(0.5) : NSColor.controlAccentColor).cgColor
+        }
         CATransaction.commit()
 
         position()
