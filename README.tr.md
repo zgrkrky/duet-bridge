@@ -28,6 +28,11 @@ OLED ekranı anında değişir; fiziksel düğmedeki değişiklikler de geri oku
 | Sessiz | Hedef çıkışı sessize alır / açar |
 | ⌥ + Sessiz | Dim |
 
+Duet Bridge, Duet'in ayarlarını (giriş türü ve kazancı, çıkış seviyeleri,
+sessiz, Dim, yönlendirme, mikser) hatırlar ve Duet yeniden takıldığında ya da
+uygulama başladığında geri yükler. Fantom besleme (48V) bu yolla asla
+açılmaz. Menüden kapatılabilir.
+
 Varsayılan çıkış Duet değilse tuşlar macOS'a bırakılır. Menü çubuğundaki
 hoparlör simgesinden hedef çıkış, adım büyüklüğü ve fiziksel düğme göstergesi
 ayarlanır. Arayüz sistem diline göre Türkçe ya da İngilizce görünür.

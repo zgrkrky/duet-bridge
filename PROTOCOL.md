@@ -97,7 +97,8 @@ Value types seen:
 | `5` | NUL-terminated UTF-8 string |
 
 Note that type `3` here carries a value byte, unlike in the tree stream where
-`juce::var` uses markers `2`/`3` alone for true/false.
+`juce::var` uses markers `2`/`3` alone for true/false. Apogee Control 2 sends
+every boolean this way (`03 <key> 00` / `03 <key> 01`), for both true and false.
 
 ## Outputs
 
@@ -108,6 +109,31 @@ Note that type `3` here carries a value byte, unlike in the tree stream where
 | `dim` | int32 `0`/`1` | |
 
 Physical knob turns arrive as `0x03` messages with the same keys.
+
+## Inputs and mixer
+
+Recorded from Apogee Control 2 on a Duet 2 (paths below `/dev/DuetII<serial>/`):
+
+| Path | Type | Notes |
+| --- | --- | --- |
+| `hwin/hwin<n>/analogRefLevel` | int32 | Input format. `1` is Mic; `2`, `3` and `4` are the other formats (Line levels, Inst); the exact mapping was not confirmed. |
+| `hwin/hwin<n>/micSettings/PreModelDuet/gain` | double | Mic preamp gain in dB, stored in whole dB. |
+| `hwin/hwin<n>/instSettings/PreModelDuet/gain` | double | Instrument gain, kept separately from the mic gain. |
+| `hwin/hwin<n>/micSettings/phantom` | bool | 48V. |
+| `hwin/hwin<n>/softLimit`, `polarityInvert`, `group` | bool | |
+| `hwout/hwout<n>/routeSource` | int32 | Output source, e.g. `0x18000000` and `0x28000000`. |
+| `mixers/mixer0/channels/channel<n>/volume` | double | dB; `channel0`/`channel1` are the analog inputs, `channel2` is playback. |
+| `mixers/mixer0/channels/channel<n>/pan` | double | 0 … 1, 0.5 is centre. |
+| `mixers/mixer0/channels/channel<n>/mute`, `solo` | bool | |
+| `mixers/mixer0/channels/master/volume`, `mute` | double, bool | |
+
+## Settings across re-plugs
+
+The Duet 2 itself keeps no settings. After it is plugged in again, ApogeeGlue
+reloads the settings it saved, and every value in that tree arrives as a
+string (`"-27.0"`, `"1"`). In testing this was usually current, but once both
+outputs came back at -20 dB instead of the levels in use. Duet Bridge keeps its
+own copy and sends back any value that differs.
 
 ## Things that did not work
 

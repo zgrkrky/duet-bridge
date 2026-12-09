@@ -41,6 +41,12 @@ private final class Settings {
         set { defaults.set(newValue, forKey: "stepDB") }
     }
 
+    /// Send the remembered Duet settings back when it appears. On by default.
+    var restoreSettings: Bool {
+        get { defaults.object(forKey: "restoreSettings") as? Bool ?? true }
+        set { defaults.set(newValue, forKey: "restoreSettings") }
+    }
+
     var overlayForExternalChanges: Bool {
         get { defaults.bool(forKey: "overlayForExternalChanges") }
         set { defaults.set(newValue, forKey: "overlayForExternalChanges") }
@@ -71,6 +77,10 @@ private final class BridgeApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
                let output = state?.outputs[target] {
                 self.overlay.show(target: target, output: output)
             }
+        }
+        glue.remembersSettings = true
+        glue.shouldRestore = { [weak self] in
+            MainActor.assumeIsolated { self?.settings.restoreSettings ?? false }
         }
         glue.start()
 
@@ -195,6 +205,10 @@ private final class BridgeApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(action(L("Show overlay for knob changes too", "Fiziksel düğmede de göstergeyi göster"), checked: settings.overlayForExternalChanges) { [weak self] in
             guard let self else { return }
             self.settings.overlayForExternalChanges.toggle()
+        })
+        menu.addItem(action(L("Restore Duet settings when it reconnects", "Duet yeniden bağlanınca ayarlarını geri yükle"), checked: settings.restoreSettings) { [weak self] in
+            guard let self else { return }
+            self.settings.restoreSettings.toggle()
         })
 
         menu.addItem(.separator())

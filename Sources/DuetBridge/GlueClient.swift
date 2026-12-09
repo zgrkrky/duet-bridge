@@ -47,6 +47,15 @@ final class GlueClient: @unchecked Sendable {
     private(set) var state: DuetState?
     var onChange: ((DuetState?, StateChangeSource) -> Void)?
 
+    /// Keep a copy of the restorable settings on disk (menu bar app only; the
+    /// command line leaves it off).
+    var remembersSettings = false
+    /// Asked when the Duet appears (app launch or re-plug) whether to send the
+    /// remembered settings back.
+    var shouldRestore: () -> Bool = { false }
+    /// Called after remembered settings were sent, with how many.
+    var onRestore: ((Int) -> Void)?
+
     private let lock = NSLock()
     private var socketFD: Int32 = -1
     private var generation = 0
@@ -61,6 +70,16 @@ final class GlueClient: @unchecked Sendable {
     /// it, while an answer carrying a corrected value must be applied.
     private var recentSends: [UInt32: [(time: Date, value: Double)]] = [:]
     private static let answerWindow: TimeInterval = 0.5
+
+    private let store = SettingsStore()
+    /// Current restorable settings, by path below the device node.
+    private var remembered: [String: StoredValue] = [:]
+    private var restorableKeys: [UInt32: String] = [:]
+    /// The Duet seen in the last tree, nil while none is present. A tree with a
+    /// Duet when this is nil means the Duet just appeared (or the app just
+    /// started), which is when it needs its settings back. A dropped
+    /// connection keeps it, since the Duet itself kept its settings then.
+    private var lastSeenUID: String?
 
     func start() {
         connect()
@@ -105,8 +124,9 @@ final class GlueClient: @unchecked Sendable {
     }
 
     private func send(path: String, value: GlueValue) -> Bool {
+        let key = GlueProtocol.key(path)
+        if let relative = restorableKeys[key] { remember(relative, value) }
         if let number = value.doubleValue {
-            let key = GlueProtocol.key(path)
             let now = Date()
             recentSends[key] = (recentSends[key] ?? []).filter { now.timeIntervalSince($0.time) < Self.answerWindow }
                 + [(now, number)]
@@ -271,10 +291,11 @@ final class GlueClient: @unchecked Sendable {
             lastTreeLoad = Date()
             loadDevice(from: root)
         case .setProperty:
-            guard let (key, value) = GlueValue.decodeSetProperty(body),
-                  let (target, property) = keyMap[key],
-                  var output = state?.outputs[target] else { return }
+            guard let (key, value) = GlueValue.decodeSetProperty(body) else { return }
             if isStaleAnswer(key: key, value: value) { return }
+            if let relative = restorableKeys[key] { remember(relative, value) }
+            guard let (target, property) = keyMap[key],
+                  var output = state?.outputs[target] else { return }
             switch property {
             case "gain": output.gain = value.doubleValue ?? output.gain
             case "mute": output.muted = value.boolValue ?? output.muted
@@ -318,33 +339,75 @@ final class GlueClient: @unchecked Sendable {
             debugLog("no Duet 2 in glue tree (devices: \(root.child("dev")?.children.map(\.name) ?? []))")
             state = nil
             keyMap = [:]
+            restorableKeys = [:]
+            lastSeenUID = nil
             onChange?(nil, .resync)
             return
+        }
+
+        let uid = device.name
+        let appeared = lastSeenUID != uid
+        lastSeenUID = uid
+        recentSends = [:]
+
+        // Settings as ApogeeGlue has them, then the remembered ones on top
+        // when the Duet just appeared with its defaults.
+        var values = RestorableSettings.collect(from: device)
+        restorableKeys = Dictionary(uniqueKeysWithValues: values.keys.map { (GlueProtocol.key("/dev/\(uid)/\($0)"), $0) })
+        var restore: [(String, StoredValue)] = []
+        if remembersSettings, appeared, shouldRestore(), let saved = store.load(uid: uid) {
+            restore = saved
+                .filter { path, value in values[path].map { !$0.sameValue(as: value) } ?? false }
+                .sorted { (RestorableSettings.order($0.key), $0.key) < (RestorableSettings.order($1.key), $1.key) }
+                .map { path, value in (path, StoredValue(kind: RestorableSettings.kind(of: path), value: value.value)) }
+            for (path, value) in restore {
+                values[path] = value
+            }
+        }
+        if remembersSettings {
+            remembered = values
+            store.save(uid: uid, values: values)
         }
 
         var outputs: [OutputTarget: OutputState] = [:]
         var keys: [UInt32: (OutputTarget, String)] = [:]
         for target in OutputTarget.allCases {
-            guard let node = hwout.child(target.treeName) else { continue }
+            guard hwout.child(target.treeName) != nil else { continue }
+            let base = "hwout/\(target.treeName)/"
             outputs[target] = OutputState(
-                gain: node.properties["gain"]?.doubleValue ?? 0,
-                muted: node.properties["mute"]?.boolValue ?? false,
-                dimmed: node.properties["dim"]?.boolValue ?? false
+                gain: values[base + "gain"]?.value ?? 0,
+                muted: (values[base + "mute"]?.value ?? 0) != 0,
+                dimmed: (values[base + "dim"]?.value ?? 0) != 0
             )
             for property in ["gain", "mute", "dim"] {
-                keys[GlueProtocol.key("/dev/\(device.name)/hwout/\(target.treeName)/\(property)")] = (target, property)
+                keys[GlueProtocol.key("/dev/\(uid)/\(base)\(property)")] = (target, property)
             }
         }
 
         keyMap = keys
-        recentSends = [:]
         state = DuetState(
             uid: device.name,
             name: { if case .string(let name) = device.properties["name"] { return name }; return "Duet" }(),
             outputs: outputs
         )
         debugLog("glue state loaded for \(device.name)")
+
+        if !restore.isEmpty {
+            for (path, value) in restore {
+                _ = send(path: "/dev/\(uid)/\(path)", value: value.glueValue)
+            }
+            debugLog("restored \(restore.count) settings for \(uid): \(restore.map(\.0).joined(separator: ", "))")
+            onRestore?(restore.count)
+        }
         onChange?(state, .resync)
+    }
+
+    private func remember(_ path: String, _ value: GlueValue) {
+        guard remembersSettings, let uid = state?.uid ?? lastSeenUID,
+              let stored = StoredValue(value, kind: RestorableSettings.kind(of: path)) else { return }
+        if let current = remembered[path], current.sameValue(as: stored) { return }
+        remembered[path] = stored
+        store.save(uid: uid, values: remembered)
     }
 }
 

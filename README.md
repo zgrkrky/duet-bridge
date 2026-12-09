@@ -26,6 +26,10 @@ of the physical knob are read back.
 - Menu bar icon shows the current level in dB; small on-screen overlay.
 - Main Out or headphones as the target, configurable step size, Dim.
 - Keys are passed through to macOS when the default output is not the Duet.
+- Remembers the Duet's settings (input format and gain, output levels, mute,
+  Dim, routing, mixer) and sends them back when the Duet is plugged in again
+  or Duet Bridge starts. Phantom power (48V) is never turned on by this. Can
+  be switched off in the menu.
 - Starts at login and restarts itself if it ever crashes.
 - Command line control for scripts and shortcuts.
 - English and Turkish UI, following the system language.
@@ -100,6 +104,7 @@ Service control: `Scripts/duet-bridge-control.sh {install|start|stop|restart|sta
 launchctl bootout gui/$(id -u)/com.local.duet-bridge
 rm ~/Library/LaunchAgents/com.local.duet-bridge.plist
 rm -rf ~/Applications/Duet\ Bridge.app
+rm -rf ~/Library/Application\ Support/DuetBridge
 tccutil reset Accessibility com.local.DuetBridge
 ```
 

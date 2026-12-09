@@ -137,11 +137,13 @@ enum GlueValue: Equatable {
     case int64(Int64)
     case unsupported
 
-    // juce::var binary markers
+    /// Marker for a setProperty message. Numbers use the juce::var binary
+    /// markers; booleans are sent the way Apogee Control 2 sends them, as
+    /// marker 3 followed by one value byte.
     var typeMarker: UInt8 {
         switch self {
         case .int: 1
-        case .bool(let value): value ? 2 : 3
+        case .bool: 3
         case .double: 4
         case .string: 5
         case .int64: 6
@@ -152,7 +154,8 @@ enum GlueValue: Equatable {
     var payload: [UInt8] {
         switch self {
         case .int(let value): withUnsafeBytes(of: value.littleEndian, Array.init)
-        case .bool, .unsupported: []
+        case .bool(let value): [value ? 1 : 0]
+        case .unsupported: []
         case .double(let value): withUnsafeBytes(of: value.bitPattern.littleEndian, Array.init)
         case .string(let value): Array(value.utf8) + [0]
         case .int64(let value): withUnsafeBytes(of: value.littleEndian, Array.init)
