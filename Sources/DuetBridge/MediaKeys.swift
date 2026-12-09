@@ -112,9 +112,11 @@ final class DefaultOutputWatcher {
         }
 
         let name = Self.string(deviceID, kAudioDevicePropertyDeviceNameCFString) ?? "Unknown"
-        let manufacturer = Self.string(deviceID, kAudioDevicePropertyDeviceManufacturerCFString) ?? ""
         deviceName = name
-        isDuet = name.localizedCaseInsensitiveContains("Duet") || manufacturer.localizedCaseInsensitiveContains("Apogee")
+        // Match on the name only: other Apogee interfaces share the
+        // manufacturer string, and the keys must not drive the Duet while
+        // sound is playing through one of them.
+        isDuet = name.localizedCaseInsensitiveContains("Duet")
         debugLog("default output: \(name) duet=\(isDuet)")
     }
 

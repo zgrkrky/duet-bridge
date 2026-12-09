@@ -53,6 +53,8 @@ final class GlueClient: @unchecked Sendable {
     private var generation = 0
     private var keyMap: [UInt32: (OutputTarget, String)] = [:]
     private var lastTreeLoad = Date.distantPast
+    private var pendingResync: DispatchWorkItem?
+    private var resyncRequested = false // guarded by lock
 
     func start() {
         connect()
@@ -125,6 +127,11 @@ final class GlueClient: @unchecked Sendable {
         }
         guard connected == 0 else {
             close(fd)
+            // State kept across a resync must not outlive a failed reconnect.
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.generation == myGeneration else { return }
+                self.dropState()
+            }
             return scheduleReconnect(myGeneration)
         }
 
@@ -147,18 +154,32 @@ final class GlueClient: @unchecked Sendable {
             }
         }
 
-        lock.withLock {
+        let wasResync = lock.withLock {
             if socketFD == fd { socketFD = -1 }
+            defer { resyncRequested = false }
+            return resyncRequested
         }
         close(fd)
-        debugLog("glue connection closed")
+        debugLog(wasResync ? "glue connection closed for resync" : "glue connection closed")
         DispatchQueue.main.async { [weak self] in
             guard let self, self.generation == myGeneration else { return }
             self.isConnected = false
-            self.state = nil
-            self.onChange?(nil, .resync)
+            if wasResync {
+                // Keep the last known state until the fresh tree arrives;
+                // bumping the generation cancels the delayed reconnect below.
+                self.connect()
+            } else {
+                self.dropState()
+            }
         }
         scheduleReconnect(myGeneration)
+    }
+
+    private func dropState() {
+        guard state != nil else { return }
+        state = nil
+        keyMap = [:]
+        onChange?(nil, .resync)
     }
 
     private func scheduleReconnect(_ myGeneration: Int) {
@@ -168,10 +189,29 @@ final class GlueClient: @unchecked Sendable {
         }
     }
 
-    /// Drops the connection; the read loop then reconnects and re-reads the tree.
+    /// Runs one resync after `delay`, coalescing requests that arrive meanwhile.
+    /// Skipped if a tree newer than the request has been loaded by then.
+    private func scheduleResync(after delay: TimeInterval) {
+        guard pendingResync == nil else { return }
+        let requestedAt = Date()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.pendingResync = nil
+            guard self.lastTreeLoad < requestedAt else { return }
+            self.resync()
+        }
+        pendingResync = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
+    /// Drops the connection; the read loop then reconnects at once and re-reads
+    /// the tree. The current state is kept meanwhile so the volume keys stay
+    /// intercepted.
     private func resync() {
         lock.withLock {
-            if socketFD >= 0 { shutdown(socketFD, SHUT_RDWR) }
+            guard socketFD >= 0 else { return }
+            resyncRequested = true
+            shutdown(socketFD, SHUT_RDWR)
         }
     }
 
@@ -218,19 +258,24 @@ final class GlueClient: @unchecked Sendable {
             // A device was plugged in or re-enumerated; the simplest correct
             // response is to fetch the whole tree again.
             let path = String(decoding: body.prefix { $0 != 0 }, as: UTF8.self)
-            if path.hasPrefix("/dev"), Date().timeIntervalSince(lastTreeLoad) > 2 {
-                debugLog("glue tree changed at \(path); resyncing")
-                resync()
-            }
+            guard path.hasPrefix("/dev") else { break }
+            // Changes arriving right after a tree load are usually part of the
+            // same burst, but one may be a real change (e.g. a Duet plugged in
+            // just after connecting), so postpone rather than drop it.
+            let delay = max(0, 2 - Date().timeIntervalSince(lastTreeLoad))
+            debugLog("glue tree changed at \(path); resyncing in \(String(format: "%.1f", delay))s")
+            scheduleResync(after: delay)
         default:
             break
         }
     }
 
     private func loadDevice(from root: GlueTree) {
-        guard let device = root.child("dev")?.children.first(where: { $0.name.hasPrefix("DuetII") })
-            ?? root.child("dev")?.children.first,
-            let hwout = device.child("hwout") else {
+        // Only the Duet 2 is supported: other Apogee devices may lay out
+        // hwout0/hwout1 differently, so never fall back to them.
+        guard let device = root.child("dev")?.children.first(where: { $0.name.hasPrefix("DuetII") }),
+              let hwout = device.child("hwout") else {
+            debugLog("no Duet 2 in glue tree (devices: \(root.child("dev")?.children.map(\.name) ?? []))")
             state = nil
             keyMap = [:]
             onChange?(nil, .resync)
