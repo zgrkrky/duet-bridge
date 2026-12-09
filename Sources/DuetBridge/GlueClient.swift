@@ -54,11 +54,13 @@ final class GlueClient: @unchecked Sendable {
     private var lastTreeLoad = Date.distantPast
     private var pendingResync: DispatchWorkItem?
     private var resyncRequested = false // guarded by lock
-    /// When each property was last sent from here. ApogeeGlue answers some
-    /// sets (e.g. mute) with the value converted to its own type; such an
-    /// answer can arrive after a newer local change and must not undo it.
-    private var lastLocalSend: [UInt32: Date] = [:]
-    private static let echoWindow: TimeInterval = 0.5
+    /// Values recently sent from here, per property key. ApogeeGlue answers
+    /// the sender about 25 ms later when it changed or converted the value
+    /// (mute comes back as a bool, gain is rounded to whole dB). An answer to
+    /// an older send can arrive after a newer local change and must not undo
+    /// it, while an answer carrying a corrected value must be applied.
+    private var recentSends: [UInt32: [(time: Date, value: Double)]] = [:]
+    private static let answerWindow: TimeInterval = 0.5
 
     func start() {
         connect()
@@ -70,7 +72,8 @@ final class GlueClient: @unchecked Sendable {
     @discardableResult
     func setGain(_ target: OutputTarget, dB: Double) -> Bool {
         guard var output = state?.outputs[target] else { return false }
-        let value = (dB.clamped(to: Self.gainRange) * 2).rounded() / 2
+        // ApogeeGlue stores whole dB only; round here so the local copy matches.
+        let value = dB.clamped(to: Self.gainRange).rounded()
         output.gain = value
         update(target, output)
         return send(path: path(target, "gain"), value: .double(value))
@@ -102,7 +105,12 @@ final class GlueClient: @unchecked Sendable {
     }
 
     private func send(path: String, value: GlueValue) -> Bool {
-        lastLocalSend[GlueProtocol.key(path)] = Date()
+        if let number = value.doubleValue {
+            let key = GlueProtocol.key(path)
+            let now = Date()
+            recentSends[key] = (recentSends[key] ?? []).filter { now.timeIntervalSince($0.time) < Self.answerWindow }
+                + [(now, number)]
+        }
         return write(GlueProtocol.setProperty(path: path, value: value))
     }
 
@@ -266,9 +274,7 @@ final class GlueClient: @unchecked Sendable {
             guard let (key, value) = GlueValue.decodeSetProperty(body),
                   let (target, property) = keyMap[key],
                   var output = state?.outputs[target] else { return }
-            if let sent = lastLocalSend[key], Date().timeIntervalSince(sent) < Self.echoWindow {
-                return
-            }
+            if isStaleAnswer(key: key, value: value) { return }
             switch property {
             case "gain": output.gain = value.doubleValue ?? output.gain
             case "mute": output.muted = value.boolValue ?? output.muted
@@ -292,6 +298,16 @@ final class GlueClient: @unchecked Sendable {
         default:
             break
         }
+    }
+
+    /// True for an answer that repeats a value sent before the latest local
+    /// change of the same property, i.e. one that would roll that change back.
+    private func isStaleAnswer(key: UInt32, value: GlueValue) -> Bool {
+        let now = Date()
+        guard let number = value.doubleValue,
+              let sends = recentSends[key]?.filter({ now.timeIntervalSince($0.time) < Self.answerWindow }),
+              let latest = sends.last else { return false }
+        return number != latest.value && sends.dropLast().contains { $0.value == number }
     }
 
     private func loadDevice(from root: GlueTree) {
@@ -321,7 +337,7 @@ final class GlueClient: @unchecked Sendable {
         }
 
         keyMap = keys
-        lastLocalSend = [:]
+        recentSends = [:]
         state = DuetState(
             uid: device.name,
             name: { if case .string(let name) = device.properties["name"] { return name }; return "Duet" }(),

@@ -44,10 +44,13 @@ The payload is:
 | `0x03` | both | set one property (below) |
 | `0x28` | server → client | level meters, about 20 per second |
 
-A client only needs to send `0x21` and then `0x03` messages. The server does not
-echo a property change back to the client that sent it, but forwards it to all
-other clients. Sometimes it replies with the value converted to its own type
-(see `mute` below).
+A client only needs to send `0x21` and then `0x03` messages. The server forwards
+a property change to all other clients at once, unchanged, and does not echo it
+to the client that sent it. When it stores a different value than it received
+(converted to its own type, or rounded), it sends that stored value to every
+client, the sender included, about 25 ms later (see `gain` and `mute` below). A
+client that sends quickly must therefore not let such an answer to an older
+send overwrite a newer local change.
 
 ## Trees
 
@@ -100,8 +103,8 @@ Note that type `3` here carries a value byte, unlike in the tree stream where
 
 | Property | Type to send | Notes |
 | --- | --- | --- |
-| `gain` | double | dB, -64 … 0. Glue calls `setOutputAttenuation` and the OLED updates. |
-| `mute` | int32 `0`/`1` | Glue echoes it back as a type `3` bool. |
+| `gain` | double | dB. Glue calls `setOutputAttenuation` and the OLED updates. Stored in whole dB: -20.5 becomes -21, -20.4 becomes -20, and the rounded value is sent back. Glue itself does not clamp (it stored -70); Duet Bridge limits to -64 … 0. The upper end was not tested on hardware. |
+| `mute` | int32 `0`/`1` | Glue answers every client, the sender included, with a type `3` bool. |
 | `dim` | int32 `0`/`1` | |
 
 Physical knob turns arrive as `0x03` messages with the same keys.
