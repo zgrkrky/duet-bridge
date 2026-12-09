@@ -67,8 +67,7 @@ private final class BridgeApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         glue.onChange = { [weak self] state, source in
             guard let self else { return }
             self.refreshStatusItem()
-            if source == .external, self.settings.overlayForExternalChanges,
-               let target = self.settings.target as OutputTarget?,
+            if case .external(let target) = source, self.settings.overlayForExternalChanges,
                let output = state?.outputs[target] {
                 self.overlay.show(target: target, output: output)
             }
@@ -262,14 +261,19 @@ private extension NSMenu {
 
 // MARK: Command line
 
-private func runCommandLine(_ arguments: [String]) -> Int32 {
+/// Connects a fresh client and waits up to three seconds for the Duet's state.
+private func connectedClient() -> GlueClient? {
     let glue = GlueClient()
     glue.start()
     let deadline = Date().addingTimeInterval(3)
     while glue.state == nil, Date() < deadline {
         RunLoop.main.run(until: Date().addingTimeInterval(0.05))
     }
-    guard let state = glue.state else {
+    return glue.state == nil ? nil : glue
+}
+
+private func runCommandLine(_ arguments: [String]) -> Int32 {
+    guard let glue = connectedClient(), let state = glue.state else {
         fputs("Could not reach ApogeeGlue or no Duet found.\n", stderr)
         return 1
     }
@@ -312,23 +316,40 @@ private func runCommandLine(_ arguments: [String]) -> Int32 {
         }
     }
 
+    let sent: Bool
     switch command {
     case "--set":
         guard arguments.count > 2, let value = Double(arguments[2]) else { return 2 }
-        glue.setGain(target, dB: value)
+        sent = glue.setGain(target, dB: value)
     case "--step":
         guard arguments.count > 2, let value = Double(arguments[2]) else { return 2 }
-        glue.setGain(target, dB: output.gain + value)
+        sent = glue.setGain(target, dB: output.gain + value)
     case "--mute":
-        glue.setMuted(target, toggle(output.muted))
+        sent = glue.setMuted(target, toggle(output.muted))
     case "--dim":
-        glue.setDimmed(target, toggle(output.dimmed))
+        sent = glue.setDimmed(target, toggle(output.dimmed))
     default:
         fputs("Unknown command: \(command)\n", stderr)
         return 2
     }
+    guard sent else {
+        fputs("Could not send the change to ApogeeGlue.\n", stderr)
+        return 1
+    }
+    let expected = glue.state
+
+    // Read the state back over a second connection, so what is printed is what
+    // ApogeeGlue now holds rather than this client's own copy.
     RunLoop.main.run(until: Date().addingTimeInterval(0.2))
-    if let state = glue.state { printState(state) }
+    guard let confirmed = connectedClient()?.state else {
+        fputs("Sent, but could not read the state back from ApogeeGlue.\n", stderr)
+        return 1
+    }
+    printState(confirmed)
+    if confirmed.outputs[target] != expected?.outputs[target] {
+        fputs("Warning: ApogeeGlue reports a different value than requested.\n", stderr)
+        return 1
+    }
     return 0
 }
 
@@ -338,7 +359,7 @@ private func acquireSingleInstanceLock() -> Bool {
 }
 
 let arguments = Array(CommandLine.arguments.dropFirst()).filter { !$0.hasPrefix("-psn_") }
-if arguments.first?.hasPrefix("--") == true, arguments.first != "--target" {
+if arguments.first?.hasPrefix("--") == true {
     exit(runCommandLine(arguments))
 }
 
